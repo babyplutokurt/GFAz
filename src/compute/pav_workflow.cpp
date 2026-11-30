@@ -180,11 +180,11 @@ PavResult compute_pav(const CompressedData &data, const PavOptions &options) {
   const uint32_t max_rule_id = rulebook.max_rule_id;
   const int delta_round = data.delta_round;
 
-  // Bottom-up rule-leaf cache. Built single-threaded; read-only during slice
-  // decoding so no synchronisation is needed.
+  // Bottom-up rule-leaf cache, off by default: it made PAV slower and larger
+  // on every graph measured. Set GFAZ_PAV_RULE_CACHE_BYTES to enable it.
   tquery::RuleLeafCache rule_cache = tquery::make_rule_cache(
       min_rule_id, rules_first, rules_second, "GFAZ_PAV_RULE_CACHE_BYTES",
-      static_cast<size_t>(1) << 30);
+      /*default_budget=*/0);
 
   // Map BED chrom -> reference slice id.
   std::unordered_map<std::string, uint32_t> path_name_to_slice;

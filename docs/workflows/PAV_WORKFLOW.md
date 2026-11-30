@@ -84,7 +84,8 @@ direction.
 Budget-aware: a rule is cached only if its accumulated leaf list (including
 recursively expanded child rules) fits within the remaining byte budget.
 Rules that don't fit fall back to recursive expansion at decode time. The
-budget defaults to 1 GiB and can be tuned via `GFAZ_PAV_RULE_CACHE_BYTES`.
+budget defaults to 0 (cache off: it slowed PAV on every graph measured) and
+can be set via `GFAZ_PAV_RULE_CACHE_BYTES`.
 
 ### Grouping modes
 
@@ -122,7 +123,7 @@ scripts/benchmark/pav_compare_gfaz_odgi.py  # path-only A/B benchmark driver
 
 | Env var                          | Default | Effect |
 |----------------------------------|---------|--------|
-| `GFAZ_PAV_RULE_CACHE_BYTES`      | `1 GiB` | Budget for the rule-leaf cache. `0` disables caching. |
+| `GFAZ_PAV_RULE_CACHE_BYTES`      | `0`     | Budget for the rule-leaf cache. `0` disables caching. |
 | `GFAZ_NUM_THREADS`               | half of CPUs, capped at 8 | Used when `-t 0` is passed. |
 | `OMP_NUM_THREADS`                | —       | Honoured if `GFAZ_NUM_THREADS` is unset. |
 
