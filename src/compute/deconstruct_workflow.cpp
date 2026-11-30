@@ -1175,36 +1175,26 @@ void deconstruct_to_vcf(const CompressedData &data,
                    "links; no snarls can be called.\n";
   }
 
-  // Process each reference contig, collecting records + contig lengths.
+  // The header lists every contig with its length, so the lengths are found
+  // first: a contig spans [0, ref_start + bases of its reference walk).
   struct ContigOut {
     std::string name;
     uint64_t length;
-    std::vector<VcfRecord> records;
   };
-  std::vector<ContigOut> contigs;
-  contigs.reserve(ref_slices.size());
-
-  for (size_t r = 0; r < ref_slices.size(); ++r) {
-    ContigOut co;
-    co.name = vcf_chrom_name(ref_display_names[r], options.emit_at);
-    const uint64_t ref_start = ident.ref_starts[ref_slices[r]];
-    co.length =
-        options.use_snarls
-            ? deconstruct_contig_snarl(
-                  seg, snarl_graph, seg_graph, slices, ref_slices[r],
-                  sample_slices, columns_local, rules_first, rules_second,
-                  rule_cache, min_rule_id, max_rule_id, delta_round, options,
-                  co.name, ref_start, co.records)
-            : deconstruct_contig(
-                  seg, slices, ref_slices[r], sample_slices, columns_local,
-                  rules_first, rules_second, rule_cache, min_rule_id,
-                  max_rule_id, delta_round, options, co.name, ref_start,
-                  co.records);
-    std::sort(co.records.begin(), co.records.end(),
-              [](const VcfRecord &a, const VcfRecord &b) {
-                return a.pos < b.pos;
-              });
-    contigs.push_back(std::move(co));
+  std::vector<ContigOut> contigs(ref_slices.size());
+  {
+    ScopedOMPThreads omp_scope(options.num_threads);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (long long r = 0; r < static_cast<long long>(ref_slices.size()); ++r) {
+      uint64_t bases = 0;
+      std::vector<NodeId> scratch;
+      auto visit = [&](NodeId node) { bases += seg.length_of(node); };
+      stream_decoded_nodes(slices[ref_slices[r]], delta_round, min_rule_id,
+                           max_rule_id, rules_first, rules_second, rule_cache,
+                           scratch, visit);
+      contigs[r].name = vcf_chrom_name(ref_display_names[r], options.emit_at);
+      contigs[r].length = ident.ref_starts[ref_slices[r]] + bases;
+    }
   }
 
   // --- VCF header ---
@@ -1240,9 +1230,33 @@ void deconstruct_to_vcf(const CompressedData &data,
   }
   out << '\n';
 
-  for (const ContigOut &co : contigs)
-    for (const VcfRecord &rec : co.records)
+  // Each contig is written as soon as it is done, so only the records of one
+  // contig are held at a time.
+  for (size_t r = 0; r < ref_slices.size(); ++r) {
+    const ContigOut &co = contigs[r];
+    std::vector<VcfRecord> records;
+    const uint64_t ref_start = ident.ref_starts[ref_slices[r]];
+    const uint64_t length =
+        options.use_snarls
+            ? deconstruct_contig_snarl(
+                  seg, snarl_graph, seg_graph, slices, ref_slices[r],
+                  sample_slices, columns_local, rules_first, rules_second,
+                  rule_cache, min_rule_id, max_rule_id, delta_round, options,
+                  co.name, ref_start, records)
+            : deconstruct_contig(
+                  seg, slices, ref_slices[r], sample_slices, columns_local,
+                  rules_first, rules_second, rule_cache, min_rule_id,
+                  max_rule_id, delta_round, options, co.name, ref_start,
+                  records);
+    if (length != co.length)
+      throw std::runtime_error("deconstruct: contig length mismatch");
+    std::sort(records.begin(), records.end(),
+              [](const VcfRecord &a, const VcfRecord &b) {
+                return a.pos < b.pos;
+              });
+    for (const VcfRecord &rec : records)
       out << rec.line << '\n';
+  }
 }
 
 } // namespace gfaz
