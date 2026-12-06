@@ -331,14 +331,14 @@ inline uint32_t seg_of_end(uint32_t v) { return v / 2u + 1u; }
 
 SegmentGraph build_segment_graph_from_links(const CompressedData &data,
                                             uint32_t num_nodes) {
-  // The biconnected decomposition runs on the *node-end* graph (a.k.a. the
+  // The bridge search runs on the *node-end* graph (a.k.a. the
   // bidirected "interval" graph): two vertices per segment (its 5' and 3' ends),
   // a "black" edge joining each segment's own two ends, and one "grey" edge per
   // L-line joining the departure end of one segment to the arrival end of the
   // other. Black edges are what let an inversion -- where a single interior node
-  // is traversed on the opposite strand -- close into a real cycle, so it lands
-  // in one biconnected block instead of looking like an articulation point (which
-  // is what happens if you collapse orientation onto a plain segment graph).
+  // is traversed on the opposite strand -- close into a real cycle, so its
+  // black edge is not a bridge (it would look like one if orientation were
+  // collapsed onto a plain segment graph).
   SegmentGraph sg;
   sg.num_nodes = num_nodes;
   const size_t nv = static_cast<size_t>(num_nodes) * 2;
@@ -422,82 +422,35 @@ find_reference_snarls_top_level(const SegmentGraph &sg,
   if (L < 2 || sg.num_nodes == 0)
     return out;
 
-  // segment id (1-based) -> ascending reference indices it occupies.
-  std::unordered_map<uint32_t, std::vector<uint32_t>> ref_idx;
-  ref_idx.reserve(L * 2 + 1);
-  for (uint32_t i = 0; i < L; ++i) {
+  // Reference visits per segment, saturating at 2: only "exactly once" matters.
+  std::vector<uint8_t> ref_visits(static_cast<size_t>(sg.num_nodes) + 1, 0);
+  for (size_t i = 0; i < L; ++i) {
     const uint32_t s = abs_seg(ref_nodes[i]);
-    if (s != 0)
-      ref_idx[s].push_back(i);
+    if (s != 0 && s <= sg.num_nodes && ref_visits[s] < 2)
+      ++ref_visits[s];
   }
 
-  // --- Iterative Hopcroft-Tarjan biconnected components over node-ends ---
-  // disc/low are 1-based timestamps over node-end vertices; 0 means unvisited.
+  // --- Bridges of the node-end graph (iterative low-link DFS) ---
+  // A segment whose black edge is a bridge is a node every walk between the two
+  // sides must pass through: one of vg's chain nodes. disc/low are 1-based
+  // timestamps over node-end vertices; 0 means unvisited.
   const size_t nv = static_cast<size_t>(sg.num_nodes) * 2;
   std::vector<uint32_t> disc(nv, 0);
   std::vector<uint32_t> low(nv, 0);
+  std::vector<uint8_t> is_bridge_seg(static_cast<size_t>(sg.num_nodes) + 1, 0);
   uint32_t timer = 0;
 
   struct Frame {
     uint32_t u;          // current node-end vertex
-    uint32_t parent_eid; // edge used to enter u (UINT32_MAX at root)
+    uint32_t parent_eid; // edge used to enter u (kInvalid at a root)
     uint64_t it;         // cursor into u's adjacency
   };
   std::vector<Frame> stack;
-  std::vector<uint32_t> edge_stack; // edge ids on the current DFS path
-  // Parallel to edge_stack: the segment of the node-end reached when the edge was
-  // pushed. A block's segment set is the union of these plus the segment of the
-  // articulation node-end bounding it.
-  std::vector<uint32_t> edge_to_seg;
-  edge_to_seg.reserve(64);
 
-  std::vector<ReferenceSnarl> candidates;
-
-  // Finish one biconnected block: `segs` is its segment set (including the
-  // bounding articulation node). Build a clean top-level snarl from it, if any.
-  auto emit_block = [&](const std::unordered_set<uint32_t> &segs) {
-    std::vector<uint32_t> ridx;
-    for (uint32_t s : segs) {
-      auto it = ref_idx.find(s);
-      if (it != ref_idx.end())
-        for (uint32_t idx : it->second)
-          ridx.push_back(idx);
-    }
-    if (ridx.size() < 2)
-      return;
-    std::sort(ridx.begin(), ridx.end());
-    const uint32_t a = ridx.front();
-    const uint32_t b = ridx.back();
-    if (a >= b)
-      return;
-    // Clean (vg-emittable) iff the reference crosses the block exactly once: no
-    // reference segment recurs within [a,b], and every reference index in [a,b]
-    // belongs to this block. A cyclic/ambiguous reference traversal (palindrome,
-    // satellite) fails this and is dropped, matching vg.
-    std::unordered_set<uint32_t> span_segs;
-    span_segs.reserve((b - a + 1) * 2 + 1);
-    bool clean = true;
-    for (uint32_t i = a; i <= b && clean; ++i) {
-      const uint32_t s = abs_seg(ref_nodes[i]);
-      if (s == 0 || !segs.count(s)) {
-        clean = false;
-        break;
-      }
-      if (!span_segs.insert(s).second) {
-        clean = false; // reference segment repeats -> cyclic traversal
-        break;
-      }
-    }
-    if (!clean)
-      return;
-    candidates.push_back(
-        ReferenceSnarl{a, b, ref_nodes[a], ref_nodes[b]});
-  };
-
-  // DFS roots: both ends of every reference segment (same component via their
-  // black edge, but seeding both is harmless and robust to isolated ends).
-  for (const auto &kv : ref_idx) {
-    const uint32_t s = kv.first;
+  // Roots: the ends of every reference segment, so only the components the
+  // reference lies in are searched.
+  for (size_t i = 0; i < L; ++i) {
+    const uint32_t s = abs_seg(ref_nodes[i]);
     if (s == 0 || s > sg.num_nodes)
       continue;
     for (uint32_t root : {end5(s), end3(s)}) {
@@ -506,76 +459,68 @@ find_reference_snarls_top_level(const SegmentGraph &sg,
       disc[root] = low[root] = ++timer;
       stack.push_back(Frame{root, DoubledGraph::kInvalid, sg.adj_start[root]});
       while (!stack.empty()) {
-      Frame &f = stack.back();
-      const uint32_t u = f.u;
-      if (f.it < sg.adj_start[u + 1]) {
-        const uint64_t pos = f.it++;
-        const uint32_t w = sg.adj[pos];
-        const uint32_t eid = sg.adj_edge[pos];
-        if (eid == f.parent_eid)
-          continue; // don't traverse the edge we came in on
-        if (disc[w] == 0) {
-          edge_stack.push_back(eid);
-          edge_to_seg.push_back(seg_of_end(w));
-          disc[w] = low[w] = ++timer;
-          stack.push_back(Frame{w, eid, sg.adj_start[w]});
-        } else if (disc[w] < disc[u]) {
-          // Back edge to an ancestor.
-          edge_stack.push_back(eid);
-          edge_to_seg.push_back(seg_of_end(w));
-          if (disc[w] < low[u])
+        Frame &f = stack.back();
+        const uint32_t u = f.u;
+        if (f.it < sg.adj_start[u + 1]) {
+          const uint64_t pos = f.it++;
+          const uint32_t w = sg.adj[pos];
+          const uint32_t eid = sg.adj_edge[pos];
+          if (eid == f.parent_eid)
+            continue; // not back along the edge we came in on
+          if (disc[w] == 0) {
+            disc[w] = low[w] = ++timer;
+            stack.push_back(Frame{w, eid, sg.adj_start[w]});
+          } else if (disc[w] < low[u]) {
             low[u] = disc[w];
-        }
-      } else {
-        const uint32_t pe = f.parent_eid;
-        const uint32_t low_u = low[u];
-        stack.pop_back();
-        if (!stack.empty()) {
+          }
+        } else {
+          const uint32_t pe = f.parent_eid;
+          const uint32_t low_u = low[u];
+          stack.pop_back();
+          if (stack.empty())
+            continue;
           const uint32_t p = stack.back().u;
           if (low_u < low[p])
             low[p] = low_u;
-          if (low_u >= disc[p]) {
-            // p is an articulation point (or root): pop the block bounded by the
-            // tree edge (p,u) == pe, collecting its segment set (bounding node p
-            // plus every endpoint reached by an edge of the block).
-            std::unordered_set<uint32_t> segs;
-            segs.insert(seg_of_end(p));
-            size_t edge_count = 0;
-            while (!edge_stack.empty()) {
-              const uint32_t e = edge_stack.back();
-              const uint32_t s = edge_to_seg.back();
-              edge_stack.pop_back();
-              edge_to_seg.pop_back();
-              segs.insert(s);
-              ++edge_count;
-              if (e == pe)
-                break;
-            }
-            if (edge_count >= 2)
-              emit_block(segs);
-          }
+          // Tree edge (p,u) is a bridge iff nothing below u reaches p or above.
+          // Black edges have ids [0, num_nodes): edge id s-1 is segment s.
+          if (low_u > disc[p] && pe < sg.num_nodes)
+            is_bridge_seg[pe + 1] = 1;
         }
-      }
       }
     }
   }
 
-  // Reduce to a non-overlapping top-level chain along the reference (outermost
-  // wins on ties). BCC spans are edge-disjoint but their reference projections
-  // can still nest/overlap when the reference is locally repetitive; the greedy
-  // keeps the earliest-starting, widest block and drops anything it covers.
-  std::sort(candidates.begin(), candidates.end(),
-            [](const ReferenceSnarl &x, const ReferenceSnarl &y) {
-              if (x.start_ref_index != y.start_ref_index)
-                return x.start_ref_index < y.start_ref_index;
-              return x.end_ref_index > y.end_ref_index;
-            });
-  int64_t last_end = -1;
-  for (const ReferenceSnarl &s : candidates) {
-    if (static_cast<int64_t>(s.start_ref_index) >= last_end) {
-      out.push_back(s);
-      last_end = static_cast<int64_t>(s.end_ref_index);
+  // --- Sites: reference intervals between consecutive boundary nodes ---
+  // A boundary is a bridge segment the reference crosses exactly once. A bridge
+  // it crosses twice leads to a dead end the reference turns around in, so it
+  // lies inside a site. The reference may repeat segments between two
+  // boundaries (satellites, palindromes); the span is still unambiguous because
+  // each boundary is crossed once.
+  auto degree = [&](uint32_t v) { return sg.adj_start[v + 1] - sg.adj_start[v]; };
+  auto departure_end = [](NodeId n) {
+    return n < 0 ? end5(abs_seg(n)) : end3(abs_seg(n));
+  };
+  auto arrival_end = [](NodeId n) {
+    return n < 0 ? end3(abs_seg(n)) : end5(abs_seg(n));
+  };
+  int64_t prev = -1;
+  for (size_t i = 0; i < L; ++i) {
+    const uint32_t s = abs_seg(ref_nodes[i]);
+    if (s == 0 || s > sg.num_nodes || !is_bridge_seg[s] || ref_visits[s] != 1)
+      continue;
+    if (prev >= 0) {
+      const uint32_t a = static_cast<uint32_t>(prev);
+      const uint32_t b = static_cast<uint32_t>(i);
+      // Two adjacent boundaries joined by one unbranched link have no
+      // alternative route between them (degree counts the black edge too).
+      const bool has_variation = b > a + 1 ||
+                                 degree(departure_end(ref_nodes[a])) > 2 ||
+                                 degree(arrival_end(ref_nodes[b])) > 2;
+      if (has_variation)
+        out.push_back(ReferenceSnarl{a, b, ref_nodes[a], ref_nodes[b]});
     }
+    prev = static_cast<int64_t>(i);
   }
   return out;
 }

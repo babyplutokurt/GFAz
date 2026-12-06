@@ -1,5 +1,5 @@
 > **Status (2026-06):** Item 1 below — `gfaz deconstruct` — is **shipped**. Its
-> default reproduces `vg deconstruct` at ~99.99% position concordance while running
+> default reproduces every `vg deconstruct` record on the graphs tested while running
 > 17–24× faster; see [DECONSTRUCT_WORKFLOW.md](../workflows/DECONSTRUCT_WORKFLOW.md). This file
 > now tracks the *remaining* VCF roadmap (items 2–5). The deconstruct entry is kept
 > for historical context.

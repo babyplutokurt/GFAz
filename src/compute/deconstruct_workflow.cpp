@@ -687,8 +687,8 @@ uint64_t deconstruct_contig_snarl(
   const uint64_t contig_length = ref_start + offset_at[ref_len];
 
   // --- Pass 2: topology-based snarls projected on the reference ---
-  // vg-compat uses the global biconnected decomposition (top-level snarls,
-  // matching vg's default granularity, with cyclic-reference blocks dropped).
+  // vg-compat bounds sites by bridge nodes the reference crosses once, which
+  // is vg's top-level granularity.
   // Default --snarl keeps the leaf-superbubble superset.
   std::vector<ReferenceSnarl> snarls =
       options.vg_compat ? find_reference_snarls_top_level(seg_graph, ref_nodes)
@@ -712,6 +712,19 @@ uint64_t deconstruct_contig_snarl(
     rev_entrance.emplace(DoubledGraph::vid(-snarls[s].end_node), s);
     rev_exit[s] = DoubledGraph::vid(-snarls[s].start_node);
   }
+
+  // In top-level mode a boundary node is never inside another site, so a
+  // haplotype that meets one before its exit has left the open site by another
+  // door (or backward through the entrance) and has no traversal of it.
+  std::vector<uint8_t> is_boundary_seg;
+  if (options.vg_compat) {
+    is_boundary_seg.assign(static_cast<size_t>(g.num_nodes) + 1, 0);
+    for (uint32_t s = 0; s < num_snarls; ++s) {
+      is_boundary_seg[DoubledGraph::vid(snarls[s].start_node) / 2 + 1] = 1;
+      is_boundary_seg[DoubledGraph::vid(snarls[s].end_node) / 2 + 1] = 1;
+    }
+  }
+  const bool abandon_at_boundary = options.vg_compat;
 
   // --- Pass 3: observe alleles, streaming each sample slice once ---
   const size_t num_samples_slices = sample_slices.size();
@@ -779,6 +792,12 @@ uint64_t deconstruct_contig_snarl(
             open = DoubledGraph::kInvalid;
             interior.clear();
             // The exit boundary may itself open the next (chained) snarl.
+            open_at(v);
+            return;
+          }
+          if (abandon_at_boundary && is_boundary_seg[v / 2 + 1]) {
+            open = DoubledGraph::kInvalid;
+            interior.clear();
             open_at(v);
             return;
           }
@@ -1162,8 +1181,8 @@ void deconstruct_to_vcf(const CompressedData &data,
   const int delta_round = data.delta_round;
 
   // Topology-based mode: build the bidirected node-side graph once from links.
-  // vg-compat additionally needs the undirected segment graph for the global
-  // biconnected (top-level snarl) decomposition.
+  // vg-compat additionally needs the node-end graph, whose bridges bound the
+  // top-level sites.
   DoubledGraph snarl_graph;
   SegmentGraph seg_graph;
   if (options.use_snarls) {

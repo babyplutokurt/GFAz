@@ -41,8 +41,8 @@ memory where both complete. It finishes whole-genome analyses on the HPRC v2.x
 graphs, where `vg` and `odgi` cannot load the input on a 512 GB machine.
 
 Outputs match the baselines: `growth` reproduces Panacus's curve exactly, `pav`
-matrices are identical to `odgi`'s, and `deconstruct` reproduces more than
-99.99% of `vg`'s sites at the same position with the same reference allele.
+matrices are identical to `odgi`'s, and `deconstruct` reproduces every site
+`vg deconstruct` reports on the graphs tested.
 Per-dataset results and the comparisons against Gzip, Zstd, sqz and GBZ are in
 the paper (see [Citation](#citation)).
 

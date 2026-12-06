@@ -4,7 +4,7 @@ Large-scale deconstruct concordance: `gfaz deconstruct` vs `vg deconstruct` on a
 whole human chromosome.
 
 This backs the headline claim that gfaz's default mode reproduces
-`vg deconstruct` at ~99.99% position concordance. Unlike the hermetic toy-fixture
+`vg deconstruct` record for record on chrY. Unlike the hermetic toy-fixture
 test (test_deconstruct_vs_vg.py), this one runs `vg` live on a multi-hundred-MB
 GFA and is therefore OPT-IN and SKIPPED by default: it requires
 GFAZ_LARGE_CONCORDANCE to be set, plus the chrY inputs and the vg binary.
@@ -49,8 +49,8 @@ CHRY_GFA = Path(os.environ.get(
     "/home/kurty/data/chrY.pan.fa.a2fb268.4030258.bc221f9.smooth.gfa"))
 CHRY_REF = os.environ.get("GFAZ_CHRY_REF", "grch38#chrY")
 
-MIN_POS_OVERLAP = 0.99
-MAX_COUNT_DELTA = 0.005
+MIN_POS_OVERLAP = 0.9999
+MAX_COUNT_DELTA = 0.0001
 
 
 def main():

@@ -44,15 +44,12 @@ struct DeconstructOptions {
   // default; the linear heuristic is a legacy mode (set false via --linear).
   bool use_snarls = true;
   // Emit one record per *top-level* snarl, matching `vg deconstruct`'s default
-  // granularity. Sites come from the global biconnected decomposition of the
-  // node-end graph (see snarl_finder.cpp): each non-trivial biconnected block
-  // the reference threads through is one snarl, and blocks with a
-  // cyclic/ambiguous reference traversal are dropped (as vg does). This
-  // collapses the leaf-bubble chains and nested bubbles the leaf-superbubble
-  // superset reports separately, and suppresses the tangled satellite/palindrome
-  // regions vg also skips. This is the default, since producing output identical
-  // to `vg deconstruct` is the goal. Set false (via the legacy --snarl flag) to
-  // get the leaf-superbubble superset instead.
+  // granularity. A site is the reference interval between two consecutive
+  // bridge segments of the node-end graph that the reference crosses once (see
+  // snarl_finder.cpp). This collapses the leaf-bubble chains and nested bubbles
+  // the leaf-superbubble superset reports separately.
+  // This is the default; set false (via the legacy --snarl flag) to get the
+  // leaf-superbubble superset instead.
   bool vg_compat = true;
 };
 

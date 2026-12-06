@@ -9,8 +9,8 @@
 > `tests/regression/test_deconstruct.py`.
 >
 > There are **three site-finding modes**. The **default is vg-compat**
-> (top-level snarls), which reproduces `vg deconstruct` at ~99.99% position
-> concordance on full human chromosomes while running 17–24× faster (see §11.4);
+> (top-level snarls), which reproduces every `vg deconstruct` record on the graphs
+> tested while running 17–24× faster (see §11.4);
 > producing output identical to `vg` is the goal of this workflow. The other two
 > modes — `--snarl` (leaf-superbubble superset) and `--linear` (the flat
 > reference-anchor heuristic documented in §4–§6) — are **legacy and will be
@@ -76,7 +76,7 @@ gfaz deconstruct -i input.gfaz -r <reference-name> [options] > out.vcf
 | `-S, --group-by-sample` | One VCF column per sample (default). |
 | `-H, --group-by-haplotype` | One VCF column per (sample, hap). |
 | `-p, --per-path` | One VCF column per path/walk (haploid). |
-| *(default)* | Emit one record per **top-level snarl** via the global biconnected decomposition, matching `vg deconstruct`'s default granularity (cyclic-reference snarls dropped). Equivalent to the former `--vg-compat`. See §11. |
+| *(default)* | Emit one record per **top-level snarl**, bounded by bridge nodes the reference crosses once, matching `vg deconstruct`'s default granularity. Equivalent to the former `--vg-compat`. See §11. |
 | `--vg-compat` (alias `--vg-compact`) | Explicit selection of the default mode (no-op; kept for backward compatibility). |
 | `--snarl` | **Legacy.** Find sites by graph topology but report the leaf-bubble *superset* (superbubbles + inversions from the stored L-line links), rather than top-level snarls. See §11. |
 | `--linear` | **Legacy.** Use the flat reference-anchor heuristic (§4–§6) instead of graph topology. |
@@ -315,8 +315,8 @@ the same rather than re-deriving these.
 ## 10. Open questions for v2
 
 - ~~Nested snarl decomposition (vg parity).~~ **Done** via `--vg-compat` (§11):
-  one record per top-level snarl from a global biconnected decomposition,
-  reproducing `vg deconstruct` at ~99.99% position concordance.
+  one record per top-level snarl, bounded by bridge nodes, reproducing every
+  `vg deconstruct` record on the graphs tested (§11.4).
 - ~~Inversion-aware allele representation.~~ **Done**: `--snarl`/`--vg-compat`
   capture inversions (node-end graph; §11.2).
 - `LV`/`PS` nested snarl-tree annotations (vg `-a` style child recursion).
@@ -348,55 +348,69 @@ resolution rather than vg parity.
 
 ### 11.2 `--vg-compat` (top-level snarls, vg parity)
 
-`vg deconstruct` emits exactly **one VCF record per top-level snarl** (it does
-not recurse into child snarls without `-a`) and drops a snarl whose reference
-traversal is ambiguous (cyclic). `--vg-compat` reproduces this with a single
-**global biconnected-component (BCC) decomposition**:
+`vg deconstruct` emits **one VCF record per top-level snarl** (it does not
+recurse into child snarls without `-a`). vg bounds a top-level snarl by *chain
+nodes*: nodes every walk between the two sides must pass through. `--vg-compat`
+finds the same boundaries with one bridge search:
 
 - **Node-end graph.** Each segment contributes two vertices (its 5′ and 3′ ends)
   joined by a *black* edge; each L-line contributes one *grey* edge between the
-  departure end of one segment and the arrival end of the other. The black edges
-  are what make a single-node **inversion** close into one biconnected block —
-  collapsing orientation onto a plain segment graph would make the inverted
-  interior node look like an articulation point and miss the site.
-- **Top-level snarls = non-trivial biconnected blocks** the reference threads
-  through. A block's reference span is `[min, max]` of the reference indices of
-  the nodes it touches; the boundaries are the reference nodes at those indices.
-  Nested bubbles and chains of leaf bubbles enclosed by one block collapse into a
-  single record — exactly vg's top-level granularity.
-- **Cyclic-reference suppression.** A block is emitted only if the reference
-  crosses it once cleanly: no reference segment recurs within `[min, max]` and
-  every reference index in that span belongs to the block. Tangled
-  palindrome/satellite regions, where the reference re-enters the block, fail
-  this test and are dropped — matching the regions vg also skips.
+  departure end of one segment and the arrival end of the other. Keeping the two
+  ends apart preserves orientation, so an inversion closes into a cycle.
+- **Boundaries = bridge segments the reference crosses once.** A segment whose
+  black edge is a bridge is a chain node. One the reference crosses twice leads
+  to a dead end the reference turns around in; it lies inside a site and is not
+  a boundary.
+- **Sites = reference intervals between consecutive boundaries.** Nested bubbles
+  and chains of leaf bubbles between two boundaries collapse into one record.
+  The reference may repeat segments inside a site (satellite arrays,
+  palindromes, centromeres); the span stays unambiguous because each boundary is
+  crossed once. An interval with no interior and no branching at either
+  boundary is skipped.
 
-The decomposition is an iterative Hopcroft–Tarjan pass, **O(V+E)**, run once per
-contig over topology — *not* in the hot per-haplotype streaming loop — so it adds
-negligible cost and preserves the speed/memory advantage.
+The search is an iterative low-link DFS, **O(V+E)**, run once per contig over
+topology and not in the per-haplotype streaming loop.
+
+Earlier versions took each biconnected block as a site, bounded by the first
+and last reference step inside it, and dropped a block whose reference repeated
+a segment. That lost the large complex sites vg reports (centromeres, the MHC,
+segmental duplications): 75 records on chr6 and 23,710 on hprc-v1.1.
 
 ### 11.3 Allele observation (shared by both modes)
 
 Once sites (snarl boundaries) are fixed, each sample slice is streamed **once**;
 a small state machine captures only the interior node stretch between a snarl's
 entrance and exit boundary node-sides (forward, or reverse-complemented for an
-inversion). Whole haplotypes are never retained. Alleles are then assembled per
-snarl exactly as in §4.2 Pass 3.5 (REF = reference interior, ALT = distinct
-sample spellings, phased `GT`, AC/AN/AF/NS, megasite guard).
+inversion). In `--vg-compat` mode a haplotype that meets any other boundary
+node before its exit has left the site by another door, or backward through
+the entrance, and contributes no allele there. Whole haplotypes are never
+retained. Alleles are then assembled per snarl exactly as in §4.2 Pass 3.5
+(REF = reference interior, ALT = distinct sample spellings, phased `GT`,
+AC/AN/AF/NS, megasite guard).
 
 ### 11.4 Validation against `vg deconstruct`
 
-Measured on the HPRC chrY/chr1/chr6 smoothed pangenomes (16 threads;
-`scripts/benchmark/compare_deconstruct_perf.py`), comparing `--vg-compat` output
-to `vg deconstruct` position-by-position:
+`--vg-compat` output compared with `vg deconstruct` (16 threads):
 
-| Dataset | vg records | `--vg-compat` records | Δ | POS concordance | speed | RSS |
-|---|---|---|---|---|---|---|
-| chrY  | 9,543      | 9,539      | −0.04% | 9,538/9,543 (99.9%) | 0.2 s vs 11 s (55×) | 219 MB vs 1.15 GB |
-| chr6  | 1,302,385  | 1,304,121  | +0.13% | 99.99%              | 20.8 s vs 364 s (17.5×) | 12.5 vs 17.2 GiB |
-| chr1  | 1,593,956  | 1,593,899  | −0.004% | 99.99%             | 28.5 s vs 696 s (24.4×) | 16.9 vs 28.2 GiB |
+| Dataset | vg records | found by gfaz | only in vg | only in gfaz |
+|---|---|---|---|---|
+| chrY (PGGB) | 9,543 | 9,543 | 0 | 0 |
+| chr6 (PGGB) | 1,302,385 | 1,302,385 | 0 | 1,789 |
+| hprc-v1.1 (Minigraph-Cactus, all CHM13 chromosomes) | 23,141,040 | 23,141,040 | 0 | 0 |
 
-At shared positions, `REF` and the `ALT` allele *set* are identical except for a
-handful of records (6 on chr6, 15 on chr1); the residual differences are
-cosmetic alt-allele *ordering* and a few large complex SVs in the pericentromere
-that gfaz's reference-anchored boundaries don't capture. The default `--snarl`
-superset is correspondingly larger (chr1 +17%, chr6 +3.2%, chrY 29,946).
+On chrY and chr6 a record matches when `POS`, `REF` and the `ALT` allele set are
+identical; on hprc-v1.1 when `POS`, the `REF` length and the number of `ALT`
+alleles are.
+
+The 1,789 extra chr6 records lie in the last 142 kb of the reference. There the
+graph forks at node 4744342: vg's top-level chain follows the other branch
+(snarl 4744342 → 4744434, a node the reference never visits), so the reference
+enters that snarl without leaving it and vg emits nothing for the rest of the
+contig. gfaz anchors sites on the reference and reports them.
+
+Genotypes: on chr6, 0.027% of haplotype calls differ, none by a different
+allele. Where one haplotype's contigs cross a site with different alleles vg
+picks the more frequent one and gfaz writes `.` (31,313 calls); where vg blanks
+a whole sample as a conflict gfaz still calls the agreeing haplotype (48).
+
+Speed is unchanged by the boundary rule: 285 s for hprc-v1.1, 6 s for chr6.

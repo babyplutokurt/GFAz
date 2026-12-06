@@ -541,10 +541,9 @@ LEGACY MODES (deprecated, removed in a future release):
 
 OUTPUT:
     A VCFv4.2 stream on stdout, computed directly on the compressed traversals
-    without materializing the GFA. By default sites are top-level snarls (the
-    global biconnected decomposition of the node-end graph built from the stored
-    L-line links), matching `vg deconstruct`'s default granularity; snarls with
-    a cyclic reference traversal are dropped, as vg does. REF/ALT alleles are
+    without materializing the GFA. By default sites are top-level snarls,
+    bounded by bridge nodes of the graph built from the stored L-line links,
+    matching `vg deconstruct`'s default granularity. REF/ALT alleles are
     spelled from segment sequences (reverse-complement aware), with the standard
     left-anchor base for indels. Genotypes are phased (each haplotype is its own
     traversal).

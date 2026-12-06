@@ -16,6 +16,12 @@ The fixtures are designed so every VCF field is hand-verifiable:
   deconstruct_revcomp_fixture.gfa
     Reference `ref` = 1+,2+,3+ (TT GG CC). HGX#0 takes node4 in REVERSE
     orientation between the flanks, so the ALT must be revcomp(AC) = GT.
+
+  deconstruct_cyclic_ref_fixture.gfa
+    Reference `ref` = 1+,2+,3+,2+,3+,4+,5+,6+ : it goes round the 2-3 cycle
+    twice between the boundary nodes 1 and 4. HG001#0 goes round once
+    (deletion of CG), HG002#0 three times (insertion of CG), and HG001#1
+    skips node 5. Expected records are those of `vg deconstruct -p ref`.
 """
 
 import sys
@@ -42,6 +48,7 @@ PANSN_REF_FIXTURE = FIXTURE_DIR / "deconstruct_pansn_ref_fixture.gfa"
 REVERSE_PATH_FIXTURE = FIXTURE_DIR / "deconstruct_reverse_path_fixture.gfa"
 LINKS_FIXTURE = FIXTURE_DIR / "deconstruct_links_fixture.gfa"
 SUBRANGE_FIXTURE = FIXTURE_DIR / "deconstruct_subrange_fixture.gfa"
+CYCLIC_REF_FIXTURE = FIXTURE_DIR / "deconstruct_cyclic_ref_fixture.gfa"
 
 
 def temp_gfaz(prefix: str) -> Path:
@@ -372,6 +379,21 @@ def test_missing_reference_errors(cli: Path, gfaz: Path):
     )
 
 
+def test_cyclic_reference_site(cli: Path, gfaz: Path):
+  # A site whose reference repeats segments is still one site: its boundaries
+  # (nodes 1 and 4) are each crossed once.
+  result = run_command([str(cli), "deconstruct", "-i", str(gfaz), "-r", "ref",
+                        "-S"])
+  require_success(result, "deconstruct cyclic reference")
+  expected = [
+      "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002",
+      "ref\t4\t.\tACGCG\tACG,ACGCGCG\t.\t.\tAC=1,1;AN=4;AF=0.25,0.25;NS=2\tGT\t1|0\t2|0",
+      "ref\t12\t.\tTA\tT\t.\t.\tAC=1;AN=4;AF=0.25;NS=2\tGT\t0|1\t0|0",
+  ]
+  assert_lines(data_lines(result.stdout), expected,
+               "deconstruct cyclic reference")
+
+
 def main():
   cli = Path(CLI_PATH)
   ensure_cli_exists(cli)
@@ -383,6 +405,7 @@ def main():
   reverse_path_gfaz = compress(cli, REVERSE_PATH_FIXTURE)
   links_gfaz = compress(cli, LINKS_FIXTURE)
   subrange_gfaz = compress(cli, SUBRANGE_FIXTURE)
+  cyclic_gfaz = compress(cli, CYCLIC_REF_FIXTURE)
   try:
     test_main_records(cli, main_gfaz)
     test_no_gt(cli, main_gfaz)
@@ -399,10 +422,11 @@ def main():
     test_subrange_reference(cli, subrange_gfaz)
     test_graph_info_at(cli, subrange_gfaz)
     test_linear_at_header_gated(cli, subrange_gfaz)
+    test_cyclic_reference_site(cli, cyclic_gfaz)
     print("✅ PASS deconstruct_regressions")
   finally:
     for p in (main_gfaz, rc_gfaz, inv_gfaz, pansn_gfaz, reverse_path_gfaz,
-              links_gfaz, subrange_gfaz):
+              links_gfaz, subrange_gfaz, cyclic_gfaz):
       if p.exists():
         p.unlink()
 

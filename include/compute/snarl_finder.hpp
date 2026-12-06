@@ -80,8 +80,7 @@ find_reference_snarls(const DoubledGraph &g,
                       const std::vector<NodeId> &ref_nodes);
 
 // Undirected segment graph (one vertex per segment, one edge per L-line) in CSR
-// form, used to compute the global biconnected decomposition that yields vg-like
-// top-level snarls. Self-loops and out-of-range links are dropped; every kept
+// form, used to find the bridges that bound vg-like top-level snarls. Self-loops and out-of-range links are dropped; every kept
 // link is one undirected edge with a unique id, stored in both directions.
 struct SegmentGraph {
   std::vector<uint64_t> adj_start; // size num_nodes+1 (segments indexed 0-based)
@@ -94,20 +93,20 @@ struct SegmentGraph {
 SegmentGraph build_segment_graph_from_links(const CompressedData &data,
                                             uint32_t num_nodes);
 
-// Top-level snarl decomposition matching `vg deconstruct`'s default granularity.
+// Top-level sites matching `vg deconstruct`'s default granularity.
 //
-// vg emits exactly one VCF record per *top-level* snarl (it does not recurse into
-// children without -a) and drops a snarl whose reference traversal is ambiguous
-// (cyclic). The top-level snarls are the non-trivial biconnected components the
-// reference threads through: each maximal 2-edge-connected block bounded by the
-// articulation nodes where the reference enters and leaves it. This collapses the
-// leaf-bubble chains and nested bubbles that `find_reference_snarls` reports
-// separately, and -- by returning only blocks the reference crosses once
-// (acyclic, every interior reference index inside the block) -- suppresses the
-// tangled palindrome/satellite regions vg also skips.
+// vg bounds a top-level snarl by chain nodes: nodes every walk between the two
+// sides must pass through. In the node-end graph those are the segments whose
+// black edge is a bridge. A site is the reference interval between two
+// consecutive bridge segments that the reference crosses exactly once; a
+// bridge it crosses twice leads to a dead end and lies inside a site. The
+// reference may repeat segments inside a site (satellites, palindromes,
+// centromeres): the span stays unambiguous because each boundary is crossed
+// once. Leaf-bubble chains and nested bubbles that `find_reference_snarls`
+// reports separately collapse into the one enclosing site.
 //
-// Returns clean top-level snarls only (the cyclic-reference blocks are dropped),
-// reduced to a non-overlapping chain ordered by reference position.
+// Returns the sites in reference order; they never overlap, and adjacent sites
+// share a boundary node.
 std::vector<ReferenceSnarl>
 find_reference_snarls_top_level(const SegmentGraph &sg,
                                 const std::vector<NodeId> &ref_nodes);
