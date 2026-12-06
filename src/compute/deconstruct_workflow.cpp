@@ -11,13 +11,17 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -215,6 +219,7 @@ struct DecodedHaplotype {
   std::unordered_map<uint32_t, uint32_t> reverse_anchor_pos;
 };
 
+
 struct VcfRecord {
   uint64_t pos = 0;
   std::string line;
@@ -256,7 +261,7 @@ std::string format_af(uint64_t ac, uint64_t an) {
 // Shared by the linear and snarl contig writers so genotypes are emitted
 // identically. Phased '|' join; '.' for missing/conflict; under a megasite
 // guard alleles collapse to 0/1.
-void append_gt_columns(std::ostringstream &line,
+void append_gt_columns(std::ostream &line,
                        const std::vector<std::vector<int>> &column_slot_allele,
                        bool guard, const DeconstructOptions &options) {
   if (!options.emit_gt)
@@ -281,7 +286,7 @@ void append_gt_columns(std::ostringstream &line,
 // Append the AC/AN/AF/NS INFO field for one VCF record (ac is per-allele counts,
 // an the total called alleles, ns the sample count). Shared by both contig
 // writers; under a megasite guard only the single collapsed alt count is shown.
-void append_info_fields(std::ostringstream &line,
+void append_info_fields(std::ostream &line,
                         const std::vector<uint64_t> &ac, uint64_t an,
                         uint64_t ns, bool guard) {
   line << "AC=";
@@ -308,44 +313,37 @@ void append_info_fields(std::ostringstream &line,
 // reference base preceding the site, used to left-anchor indels; under a
 // megasite guard the record collapses to a single symbolic <CPX> alt. Shared by
 // both contig writers so REF/ALT are formatted identically.
-uint64_t write_record_head(std::ostringstream &line,
-                           const std::string &contig_name, bool guard,
-                           bool substitution, uint64_t interior_start, char prev,
+template <class Alleles>
+uint64_t write_record_head(std::ostream &line, const std::string &contig_name,
+                           bool guard, bool substitution,
+                           uint64_t interior_start, char prev,
                            const std::string &ref_allele,
-                           const std::vector<std::string> &alleles,
-                           uint64_t ref_start, const std::string &id_field = ".") {
-  uint64_t pos;
-  std::string ref_field;
-  std::vector<std::string> alt_fields;
+                           const Alleles &alleles, uint64_t ref_start,
+                           const std::string &id_field = ".") {
+  // Indels are left-anchored on the preceding reference base; substitutions
+  // start at the first interior base.
+  const bool anchored = !substitution;
+  uint64_t pos = (anchored ? interior_start : interior_start + 1) + ref_start;
+
+  // The alleles are streamed straight into the record: a site can span
+  // megabases, and a copy per allele would double its footprint.
+  line << contig_name << '\t' << pos << '\t' << id_field << '\t';
+  if (anchored)
+    line << prev;
   if (guard) {
     // Megasite: collapse to a single symbolic record.
-    pos = substitution ? interior_start + 1 : interior_start;
-    ref_field = substitution
-                    ? (ref_allele.empty() ? std::string("N") : ref_allele)
-                    : std::string(1, prev);
-    alt_fields.push_back("<CPX>");
-  } else if (substitution) {
-    pos = interior_start + 1;
-    ref_field = ref_allele;
-    for (size_t a = 1; a < alleles.size(); ++a)
-      alt_fields.push_back(alleles[a]);
+    if (substitution)
+      line << (ref_allele.empty() ? std::string("N") : ref_allele);
+    line << "\t<CPX>";
   } else {
-    pos = interior_start; // anchor base position (1-based)
-    ref_field = std::string(1, prev) + ref_allele;
-    for (size_t a = 1; a < alleles.size(); ++a)
-      alt_fields.push_back(std::string(1, prev) + alleles[a]);
-  }
-
-  // Shift into the reference contig's coordinate frame when the reference path
-  // is a subrange of its contig (ref_start == 0 for whole-contig references).
-  pos += ref_start;
-
-  line << contig_name << '\t' << pos << '\t' << id_field << '\t' << ref_field
-       << '\t';
-  for (size_t a = 0; a < alt_fields.size(); ++a) {
-    if (a)
-      line << ',';
-    line << alt_fields[a];
+    line << ref_allele << '\t';
+    for (size_t a = 1; a < alleles.size(); ++a) {
+      if (a > 1)
+        line << ',';
+      if (anchored)
+        line << prev;
+      line << alleles[a];
+    }
   }
   line << "\t.\t.\t";
   return pos;
@@ -643,20 +641,70 @@ uint64_t deconstruct_contig(
 // (forward or, for inversions, reversed) -- whole paths are never retained.
 // ---------------------------------------------------------------------------
 
+// Append-only array stored in fixed-size blocks. Growing never copies the
+// contents or over-allocates, unlike std::vector, whose doubling briefly holds
+// two copies of a multi-gigabyte buffer and leaves up to half of it unused.
+template <class T> class BlockVec {
+public:
+  void push_back(const T &v) {
+    if ((size_ & kMask) == 0)
+      blocks_.emplace_back(new T[kBlock]);
+    blocks_.back()[size_ & kMask] = v;
+    ++size_;
+  }
+  const T &operator[](size_t i) const { return blocks_[i >> kShift][i & kMask]; }
+  size_t size() const { return size_; }
+
+private:
+  static constexpr size_t kShift = 16;
+  static constexpr size_t kBlock = size_t(1) << kShift;
+  static constexpr size_t kMask = kBlock - 1;
+  std::vector<std::unique_ptr<T[]>> blocks_;
+  size_t size_ = 0;
+};
+
 // One captured interior: the node stretch a sample spelled through a snarl,
 // already normalized to the reference (forward) orientation. The interior nodes
-// live in a single shared flat pool (interior_pool); each record just points at
-// its slice [off, off + len). Storing observations as fixed 16-byte records over
-// a flat pool -- rather than a std::vector<NodeId> per observation -- avoids one
-// heap allocation per observation. At chromosome scale there is roughly one
-// observation per (sample x snarl): hundreds of millions of them, with an
-// average interior of ~1 node, so the per-vector control block + malloc chunk
-// dominated peak RSS.
+// live in the flat pool of the thread that streamed the sample; a record holds
+// only its snarl and where its nodes start, and its length is the distance to
+// the next record's start. At chromosome scale there is roughly one observation
+// per (sample x snarl), hundreds of millions of them with an average interior
+// of ~1 node, so the bytes per observation set the peak RSS of deconstruct.
+//
+// Most haplotypes carry the reference allele at most sites. Such an observation
+// is only flagged (kObsIsRef) and adds no nodes to the pool: it needs no allele
+// string later, since it is allele 0 by definition.
 struct ObsRec {
-  uint32_t snarl = 0;
-  uint32_t slice_local = 0;
-  uint32_t off = 0; // start index in interior_pool
-  uint32_t len = 0; // number of interior nodes
+  uint32_t snarl; // snarl index, with kObsIsRef set when the interior is the
+                  // reference's own
+  uint32_t off;   // start index in the owning thread's interior pool
+};
+constexpr uint32_t kObsIsRef = uint32_t(1) << 31;
+
+// The observations of one sample slice: a contiguous run of records in the
+// buffer of the thread that streamed it.
+struct ObsRun {
+  uint32_t tid = 0;
+  uint32_t first = 0;
+  uint32_t count = 0;
+};
+
+// Stream buffer that appends to a std::string which can then be moved out, so
+// a megabase record is never held as both a stream buffer and a string.
+class StringSinkBuf : public std::streambuf {
+public:
+  std::string str;
+
+protected:
+  std::streamsize xsputn(const char *s, std::streamsize n) override {
+    str.append(s, static_cast<size_t>(n));
+    return n;
+  }
+  int_type overflow(int_type c) override {
+    if (!traits_type::eq_int_type(c, traits_type::eof()))
+      str.push_back(traits_type::to_char_type(c));
+    return traits_type::not_eof(c);
+  }
 };
 
 uint64_t deconstruct_contig_snarl(
@@ -668,7 +716,7 @@ uint64_t deconstruct_contig_snarl(
     const std::vector<int32_t> &rules_second, const RuleLeafCache &rule_cache,
     uint32_t min_rule_id, uint32_t max_rule_id, int delta_round,
     const DeconstructOptions &options, const std::string &contig_name,
-    uint64_t ref_start, std::vector<VcfRecord> &records) {
+    uint64_t ref_start, std::ostream &out, std::vector<VcfRecord> &records) {
   // --- Pass 1: reference profile ---
   std::vector<NodeId> ref_nodes;
   {
@@ -718,7 +766,7 @@ uint64_t deconstruct_contig_snarl(
   // door (or backward through the entrance) and has no traversal of it.
   std::vector<uint8_t> is_boundary_seg;
   if (options.vg_compat) {
-    is_boundary_seg.assign(static_cast<size_t>(g.num_nodes) + 1, 0);
+    is_boundary_seg.assign(static_cast<size_t>(seg.num_nodes) + 1, 0);
     for (uint32_t s = 0; s < num_snarls; ++s) {
       is_boundary_seg[DoubledGraph::vid(snarls[s].start_node) / 2 + 1] = 1;
       is_boundary_seg[DoubledGraph::vid(snarls[s].end_node) / 2 + 1] = 1;
@@ -727,275 +775,353 @@ uint64_t deconstruct_contig_snarl(
   const bool abandon_at_boundary = options.vg_compat;
 
   // --- Pass 3: observe alleles, streaming each sample slice once ---
+  // Each thread keeps the observations of the slices it streams in its own
+  // buffers. They are indexed in place below rather than merged, so no second
+  // copy of them is ever made.
   const size_t num_samples_slices = sample_slices.size();
-  std::vector<ObsRec> observations;
-  std::vector<NodeId> interior_pool;
-  {
-    ScopedOMPThreads omp_scope(options.num_threads);
-    const int T = std::max(1, omp_scope.effective_threads());
-    std::vector<std::vector<ObsRec>> per_thread(T);
-    std::vector<std::vector<NodeId>> per_thread_pool(T);
+  ScopedOMPThreads omp_scope(options.num_threads);
+  const int T = std::max(1, omp_scope.effective_threads());
+  std::vector<BlockVec<ObsRec>> thread_obs(T);
+  std::vector<BlockVec<NodeId>> thread_pool(T);
+  std::vector<ObsRun> runs(num_samples_slices);
 #pragma omp parallel num_threads(T)
-    {
-      const int tid =
+  {
+    const int tid =
 #ifdef _OPENMP
-          omp_get_thread_num();
+        omp_get_thread_num();
 #else
-          0;
+        0;
 #endif
-      std::vector<ObsRec> &local = per_thread[tid];
-      std::vector<NodeId> &pool = per_thread_pool[tid];
-      std::vector<NodeId> scratch;
+    BlockVec<ObsRec> &local = thread_obs[tid];
+    BlockVec<NodeId> &pool = thread_pool[tid];
+    std::vector<NodeId> scratch;
 #pragma omp for schedule(dynamic, 16)
-      for (long long si = 0; si < static_cast<long long>(num_samples_slices);
-           ++si) {
-        const uint32_t slice_id = sample_slices[si];
-        uint32_t open = DoubledGraph::kInvalid;
-        bool reversed = false;
-        uint32_t exit_v = 0;
-        std::vector<NodeId> interior;
-        auto open_at = [&](uint32_t v) {
-          auto f = fwd_entrance.find(v);
-          if (f != fwd_entrance.end()) {
-            open = f->second;
-            reversed = false;
-            exit_v = fwd_exit[open];
-            interior.clear();
-            return;
+    for (long long si = 0; si < static_cast<long long>(num_samples_slices);
+         ++si) {
+      const uint32_t slice_id = sample_slices[si];
+      const size_t first = local.size();
+      uint32_t open = DoubledGraph::kInvalid;
+      bool reversed = false;
+      uint32_t exit_v = 0;
+      std::vector<NodeId> interior;
+      auto open_at = [&](uint32_t v) {
+        auto f = fwd_entrance.find(v);
+        if (f != fwd_entrance.end()) {
+          open = f->second;
+          reversed = false;
+          exit_v = fwd_exit[open];
+          interior.clear();
+          return;
+        }
+        auto r = rev_entrance.find(v);
+        if (r != rev_entrance.end()) {
+          open = r->second;
+          reversed = true;
+          exit_v = rev_exit[open];
+          interior.clear();
+        }
+      };
+      auto visit = [&](NodeId node) {
+        const uint32_t v = DoubledGraph::vid(node);
+        if (open == DoubledGraph::kInvalid) {
+          open_at(v);
+          return;
+        }
+        if (v == exit_v) {
+          // Append this interior to the thread's flat pool, normalized to the
+          // reference (forward) orientation, unless it is the reference's own.
+          const NodeId *ref_interior =
+              ref_nodes.data() + snarls[open].start_ref_index + 1;
+          const size_t ref_interior_len = snarls[open].end_ref_index -
+                                          snarls[open].start_ref_index - 1;
+          bool is_ref = interior.size() == ref_interior_len;
+          if (!reversed) {
+            for (size_t i = 0; is_ref && i < ref_interior_len; ++i)
+              is_ref = interior[i] == ref_interior[i];
+          } else {
+            for (size_t i = 0; is_ref && i < ref_interior_len; ++i)
+              is_ref = static_cast<NodeId>(-interior[ref_interior_len - 1 - i]) ==
+                       ref_interior[i];
           }
-          auto r = rev_entrance.find(v);
-          if (r != rev_entrance.end()) {
-            open = r->second;
-            reversed = true;
-            exit_v = rev_exit[open];
-            interior.clear();
+          local.push_back(ObsRec{is_ref ? (open | kObsIsRef) : open,
+                                 static_cast<uint32_t>(pool.size())});
+          if (is_ref) {
+            // nothing to store
+          } else if (!reversed) {
+            for (NodeId n : interior)
+              pool.push_back(n);
+          } else {
+            for (auto it = interior.rbegin(); it != interior.rend(); ++it)
+              pool.push_back(static_cast<NodeId>(-*it));
           }
-        };
-        auto visit = [&](NodeId node) {
-          const uint32_t v = DoubledGraph::vid(node);
-          if (open == DoubledGraph::kInvalid) {
-            open_at(v);
-            return;
-          }
-          if (v == exit_v) {
-            // Append this interior to the thread's flat pool (normalized to the
-            // reference / forward orientation) and record only its extent.
-            const uint32_t off = static_cast<uint32_t>(pool.size());
-            if (!reversed) {
-              pool.insert(pool.end(), interior.begin(), interior.end());
-            } else {
-              for (auto it = interior.rbegin(); it != interior.rend(); ++it)
-                pool.push_back(static_cast<NodeId>(-*it));
-            }
-            local.push_back(ObsRec{open, static_cast<uint32_t>(si), off,
-                                   static_cast<uint32_t>(pool.size() - off)});
-            open = DoubledGraph::kInvalid;
-            interior.clear();
-            // The exit boundary may itself open the next (chained) snarl.
-            open_at(v);
-            return;
-          }
-          if (abandon_at_boundary && is_boundary_seg[v / 2 + 1]) {
-            open = DoubledGraph::kInvalid;
-            interior.clear();
-            open_at(v);
-            return;
-          }
-          interior.push_back(node);
-        };
-        stream_decoded_nodes(slices[slice_id], delta_round, min_rule_id,
-                             max_rule_id, rules_first, rules_second, rule_cache,
-                             scratch, visit);
-        // A slice still "open" at end never reached the exit: no clean span.
-      }
-    }
-    // Merge per-thread records and interior pools into the two shared flat
-    // arrays, draining and freeing each thread's buffers as we go so that the
-    // per-thread and merged copies never both reside in memory at full size.
-    size_t total_recs = 0, total_pool = 0;
-    for (int t = 0; t < T; ++t) {
-      total_recs += per_thread[t].size();
-      total_pool += per_thread_pool[t].size();
-    }
-    // off/len index the interior pool; the observation index k (below) and the
-    // obs_by_snarl entries index the observations array. Both are 32-bit, so a
-    // contig whose observation count (~haplotypes x snarls-spanned) or interior
-    // pool would exceed 2^32 is rejected cleanly rather than silently wrapping.
-    // Current inputs sit ~30x under this (chr1: ~142M); widen these indices to
-    // 64-bit only when a real input needs it (doubles obs_by_snarl).
-    if (total_pool > std::numeric_limits<uint32_t>::max())
-      throw std::runtime_error(
-          "deconstruct: snarl interior pool exceeds 2^32 nodes; "
-          "widen ObsRec off/len to 64-bit");
-    if (total_recs > std::numeric_limits<uint32_t>::max())
-      throw std::runtime_error(
-          "deconstruct: snarl observation count exceeds 2^32; "
-          "widen the observation index / obs_by_snarl to 64-bit");
-    observations.reserve(total_recs);
-    interior_pool.reserve(total_pool);
-    for (int t = 0; t < T; ++t) {
-      const uint32_t base = static_cast<uint32_t>(interior_pool.size());
-      std::vector<NodeId> &pl = per_thread_pool[t];
-      interior_pool.insert(interior_pool.end(), pl.begin(), pl.end());
-      std::vector<NodeId>().swap(pl);
-      std::vector<ObsRec> &rc = per_thread[t];
-      for (ObsRec r : rc) {
-        r.off += base;
-        observations.push_back(r);
-      }
-      std::vector<ObsRec>().swap(rc);
+          open = DoubledGraph::kInvalid;
+          interior.clear();
+          // The exit boundary may itself open the next (chained) snarl.
+          open_at(v);
+          return;
+        }
+        if (abandon_at_boundary && is_boundary_seg[v / 2 + 1]) {
+          open = DoubledGraph::kInvalid;
+          interior.clear();
+          open_at(v);
+          return;
+        }
+        interior.push_back(node);
+      };
+      stream_decoded_nodes(slices[slice_id], delta_round, min_rule_id,
+                           max_rule_id, rules_first, rules_second, rule_cache,
+                           scratch, visit);
+      // A slice still "open" at end never reached the exit: no clean span.
+      runs[si] = ObsRun{static_cast<uint32_t>(tid), static_cast<uint32_t>(first),
+                        static_cast<uint32_t>(local.size() - first)};
     }
   }
 
-  // Group observations by snarl for per-site assembly. The allele numbering
-  // assigned below is first-seen order over each snarl's observations, so that
-  // order must not depend on Pass 3's thread scheduling. Sort each snarl's
-  // observations by their source slice; this reproduces the single-thread order
-  // (Pass 3 streams slices in ascending order, keeping one slice's observations
-  // contiguous), making the whole VCF thread-count invariant.
-  std::vector<std::vector<uint32_t>> obs_by_snarl(num_snarls);
-  for (uint32_t k = 0; k < observations.size(); ++k)
-    obs_by_snarl[observations[k].snarl].push_back(k);
-  for (auto &ks : obs_by_snarl)
-    std::stable_sort(ks.begin(), ks.end(), [&](uint32_t a, uint32_t b) {
-      return observations[a].slice_local < observations[b].slice_local;
-    });
+  // Observations are numbered in slice order: slice si owns the global indices
+  // [run_start[si], run_start[si + 1]). Pool offsets and record indices are
+  // 32-bit, so a contig that overflows them is rejected cleanly rather than
+  // silently wrapping. Current inputs sit ~30x under the limit (chr1: ~142M
+  // observations).
+  for (int t = 0; t < T; ++t)
+    if (thread_pool[t].size() > std::numeric_limits<uint32_t>::max() ||
+        thread_obs[t].size() > std::numeric_limits<uint32_t>::max())
+      throw std::runtime_error(
+          "deconstruct: snarl observations exceed 2^32 in one thread; "
+          "widen ObsRec / ObsRun to 64-bit");
+  std::vector<uint64_t> run_start(num_samples_slices + 1, 0);
+  for (size_t si = 0; si < num_samples_slices; ++si)
+    run_start[si + 1] = run_start[si] + runs[si].count;
+  const uint64_t total_obs = run_start[num_samples_slices];
+  if (num_snarls >= kObsIsRef)
+    throw std::runtime_error("deconstruct: more than 2^31 sites on one contig");
+  if (total_obs > std::numeric_limits<uint32_t>::max())
+    throw std::runtime_error(
+        "deconstruct: snarl observation count exceeds 2^32; "
+        "widen the observation index to 64-bit");
+
+  // Group the observations by snarl: obs_index[obs_start[s] .. obs_start[s+1])
+  // lists snarl s's observations. The allele numbering assigned below is
+  // first-seen order over that list, so its order must not depend on Pass 3's
+  // thread scheduling. Filling it slice by slice leaves every list in ascending
+  // slice order, which is the single-thread order, so the whole VCF is
+  // thread-count invariant.
+  std::vector<uint32_t> obs_start(num_snarls + 1, 0);
+  for (size_t si = 0; si < num_samples_slices; ++si) {
+    const ObsRun &run = runs[si];
+    const BlockVec<ObsRec> &recs = thread_obs[run.tid];
+    for (uint32_t j = 0; j < run.count; ++j)
+      ++obs_start[(recs[run.first + j].snarl & ~kObsIsRef) + 1];
+  }
+  for (size_t s = 0; s < num_snarls; ++s)
+    obs_start[s + 1] += obs_start[s];
+  std::vector<uint32_t> obs_index(total_obs);
+  {
+    std::vector<uint32_t> cursor(obs_start.begin(), obs_start.end() - 1);
+    for (size_t si = 0; si < num_samples_slices; ++si) {
+      const ObsRun &run = runs[si];
+      const BlockVec<ObsRec> &recs = thread_obs[run.tid];
+      const uint32_t base = static_cast<uint32_t>(run_start[si]);
+      for (uint32_t j = 0; j < run.count; ++j)
+        obs_index[cursor[recs[run.first + j].snarl & ~kObsIsRef]++] = base + j;
+    }
+  }
+
+  // One observation, resolved from its global index.
+  struct ObsView {
+    uint32_t slice_local;
+    uint32_t tid;
+    uint32_t off;
+    uint32_t len;
+    bool is_ref;
+  };
+  auto view_of = [&](uint32_t k) {
+    // Last slice whose run starts at or before k (empty runs share a start with
+    // the run after them, so this is never an empty one).
+    const uint32_t si = static_cast<uint32_t>(
+        std::upper_bound(run_start.begin(), run_start.end(), k) -
+        run_start.begin() - 1);
+    const ObsRun &run = runs[si];
+    const BlockVec<ObsRec> &recs = thread_obs[run.tid];
+    const size_t j = run.first + (k - run_start[si]);
+    const uint32_t off = recs[j].off;
+    const uint32_t end =
+        j + 1 < recs.size() ? recs[j + 1].off
+                            : static_cast<uint32_t>(thread_pool[run.tid].size());
+    return ObsView{si, run.tid, off, end - off,
+                   (recs[j].snarl & kObsIsRef) != 0};
+  };
 
   // --- Pass 4: assemble + emit one record per varying snarl ---
   // Per-snarl iterations are independent: every working buffer is either
   // iteration-local or a thread-private scratch (slice_allele, reset via
-  // touched). Records are written to per-thread buffers and merged afterward;
-  // the caller re-sorts records by POS, so emission order does not matter.
-  {
-    ScopedOMPThreads omp_scope(options.num_threads);
-    const int T = std::max(1, omp_scope.effective_threads());
-    std::vector<std::vector<VcfRecord>> per_thread(T);
-#pragma omp parallel num_threads(T)
-    {
+  // touched). Snarls are assembled a chunk at a time. When they are in
+  // reference order and do not overlap, so are their records, and each chunk is
+  // written as soon as it is done; only one chunk of VCF text is then held.
+  // Otherwise the records go to `records` for the caller to sort.
+  bool in_order = true;
+  for (size_t s = 1; s < num_snarls && in_order; ++s)
+    in_order = snarls[s].start_ref_index >= snarls[s - 1].end_ref_index;
+
+  const size_t kChunk = size_t(1) << 15;
+  std::vector<std::vector<int>> thread_slice_allele(
+      T, std::vector<int>(num_samples_slices, -1));
+  std::vector<std::string> lines;
+  std::vector<uint64_t> line_pos;
+  uint64_t last_pos = 0;
+  bool wrote_any = false;
+  for (size_t chunk_begin = 0; chunk_begin < num_snarls;
+       chunk_begin += kChunk) {
+    const size_t chunk_size = std::min(kChunk, num_snarls - chunk_begin);
+    lines.assign(chunk_size, std::string());
+    line_pos.assign(chunk_size, 0);
+#pragma omp parallel for schedule(dynamic, 16) num_threads(T)
+    for (long long ci = 0; ci < static_cast<long long>(chunk_size); ++ci) {
       const int tid =
 #ifdef _OPENMP
           omp_get_thread_num();
 #else
           0;
 #endif
-      std::vector<VcfRecord> &local_records = per_thread[tid];
       // Thread-private allele scratch, reset between snarls via `touched`.
-      std::vector<int> slice_allele(num_samples_slices, -1);
-#pragma omp for schedule(dynamic, 16)
-      for (long long sll = 0; sll < static_cast<long long>(num_snarls); ++sll) {
-        const uint32_t s = static_cast<uint32_t>(sll);
-        const uint32_t src_ref_index = snarls[s].start_ref_index;
-        const uint32_t sink_ref_index = snarls[s].end_ref_index;
+      std::vector<int> &slice_allele = thread_slice_allele[tid];
+      const uint32_t s = static_cast<uint32_t>(chunk_begin + ci);
+      const uint32_t src_ref_index = snarls[s].start_ref_index;
+      const uint32_t sink_ref_index = snarls[s].end_ref_index;
 
-        std::string ref_allele;
-        for (uint32_t i = src_ref_index + 1; i < sink_ref_index; ++i)
-          seg.append(ref_allele, ref_nodes[i]);
+      // Each distinct allele is stored once; the index holds views into the
+      // deque, whose elements never move.
+      std::deque<std::string> alleles;
+      alleles.emplace_back();
+      for (uint32_t i = src_ref_index + 1; i < sink_ref_index; ++i)
+        seg.append(alleles[0], ref_nodes[i]);
+      const std::string &ref_allele = alleles[0];
+      std::unordered_map<std::string_view, int> allele_index;
+      allele_index.emplace(std::string_view(ref_allele), 0);
+      // For -a (AT field): the first observation that introduced each ALT
+      // allele, used to spell its traversal. Index 0 (REF) is a placeholder;
+      // the REF traversal comes from ref_nodes. Only populated when emit_at.
+      std::vector<ObsView> allele_src;
+      if (options.emit_at)
+        allele_src.push_back(ObsView{0u, 0u, 0u, 0u, true});
 
-        std::unordered_map<std::string, int> allele_index;
-        allele_index.emplace(ref_allele, 0);
-        std::vector<std::string> alleles;
-        alleles.push_back(ref_allele);
-        // For -a (AT field): the interior-pool extent (off,len) of the first
-        // observation that introduced each ALT allele, used to spell its
-        // traversal. Index 0 (REF) is a placeholder; the REF traversal comes
-        // from ref_nodes. Only populated when emit_at.
-        std::vector<std::pair<uint32_t, uint32_t>> allele_src;
-        if (options.emit_at)
-          allele_src.emplace_back(0u, 0u);
-
-        // Reset only the slots we touch (slice_allele is reused across snarls).
-        std::vector<uint32_t> touched;
-        touched.reserve(obs_by_snarl[s].size());
-        for (uint32_t k : obs_by_snarl[s]) {
-          const ObsRec &obs = observations[k];
-          std::string allele;
-          for (uint32_t i = 0; i < obs.len; ++i)
-            seg.append(allele, interior_pool[obs.off + i]);
-          auto ai = allele_index.find(allele);
-          int idx;
-          if (ai == allele_index.end()) {
-            idx = static_cast<int>(alleles.size());
-            allele_index.emplace(allele, idx);
-            alleles.push_back(allele);
-            if (options.emit_at)
-              allele_src.emplace_back(obs.off, obs.len);
-          } else {
-            idx = ai->second;
-          }
-          slice_allele[obs.slice_local] = idx;
-          touched.push_back(obs.slice_local);
-        }
-
-        if (alleles.size() < 2) {
-          for (uint32_t t : touched)
-            slice_allele[t] = -1;
+      // Reset only the slots we touch (slice_allele is reused across snarls).
+      std::vector<uint32_t> touched;
+      touched.reserve(obs_start[s + 1] - obs_start[s]);
+      std::string allele;
+      for (uint32_t oi = obs_start[s]; oi < obs_start[s + 1]; ++oi) {
+        const ObsView obs = view_of(obs_index[oi]);
+        touched.push_back(obs.slice_local);
+        if (obs.is_ref) {
+          slice_allele[obs.slice_local] = 0;
           continue;
         }
-
-        bool substitution = true;
-        for (size_t a = 1; a < alleles.size() && substitution; ++a)
-          substitution = (alleles[a].size() == ref_allele.size());
-
-        const uint64_t interior_start = offset_at[src_ref_index + 1];
-        const uint64_t span =
-            offset_at[sink_ref_index] - offset_at[src_ref_index + 1];
-        const bool guard =
-            options.max_site_length != 0 && span > options.max_site_length;
-
-        std::vector<std::vector<int>> column_slot_allele;
-        std::vector<uint64_t> ac;
-        uint64_t an = 0, ns = 0;
-        tally_columns(columns, slice_allele, alleles.size(), column_slot_allele,
-                      ac, an, ns);
-
-        const char prev = seg.last_base(ref_nodes[src_ref_index]);
-        // -a: snarl boundary id (>src>sink in gfaz's node space) for the ID
-        // column; otherwise "." (the default).
-        std::string id_field = ".";
-        if (options.emit_at) {
-          id_field.clear();
-          append_oriented_node(id_field, ref_nodes[src_ref_index], seg.names);
-          append_oriented_node(id_field, ref_nodes[sink_ref_index], seg.names);
+        const BlockVec<NodeId> &pool = thread_pool[obs.tid];
+        allele.clear();
+        for (uint32_t i = 0; i < obs.len; ++i)
+          seg.append(allele, pool[obs.off + i]);
+        auto ai = allele_index.find(std::string_view(allele));
+        int idx;
+        if (ai == allele_index.end()) {
+          idx = static_cast<int>(alleles.size());
+          alleles.push_back(std::move(allele));
+          allele.clear();
+          allele_index.emplace(std::string_view(alleles.back()), idx);
+          if (options.emit_at)
+            allele_src.push_back(obs);
+        } else {
+          idx = ai->second;
         }
-        std::ostringstream line;
-        const uint64_t pos = write_record_head(line, contig_name, guard,
-                                               substitution, interior_start,
-                                               prev, ref_allele, alleles,
-                                               ref_start, id_field);
-        append_info_fields(line, ac, an, ns, guard);
-        // -a: AT (allele traversal), one '>'/'<'-oriented node path per allele
-        // (REF first), each = src boundary + interior + sink boundary, in
-        // gfaz's 1-based node space. Skipped under the megasite guard, which
-        // already collapses the alleles to a single symbolic <CPX> record.
-        if (options.emit_at && !guard) {
-          line << ";AT=";
-          for (size_t a = 0; a < alleles.size(); ++a) {
-            if (a)
-              line << ',';
-            std::string at;
-            append_oriented_node(at, ref_nodes[src_ref_index], seg.names);
-            if (a == 0) {
-              for (uint32_t i = src_ref_index + 1; i < sink_ref_index; ++i)
-                append_oriented_node(at, ref_nodes[i], seg.names);
-            } else {
-              const auto &ext = allele_src[a];
-              for (uint32_t i = 0; i < ext.second; ++i)
-                append_oriented_node(at, interior_pool[ext.first + i], seg.names);
-            }
-            append_oriented_node(at, ref_nodes[sink_ref_index], seg.names);
-            line << at;
-          }
-        }
-        append_gt_columns(line, column_slot_allele, guard, options);
-        local_records.push_back(VcfRecord{pos, line.str()});
+        slice_allele[obs.slice_local] = idx;
+      }
 
+      if (alleles.size() < 2) {
         for (uint32_t t : touched)
           slice_allele[t] = -1;
+        continue;
       }
+
+      bool substitution = true;
+      size_t allele_bytes = 0;
+      for (size_t a = 0; a < alleles.size(); ++a) {
+        substitution = substitution && alleles[a].size() == ref_allele.size();
+        allele_bytes += alleles[a].size() + 2;
+      }
+
+      const uint64_t interior_start = offset_at[src_ref_index + 1];
+      const uint64_t span =
+          offset_at[sink_ref_index] - offset_at[src_ref_index + 1];
+      const bool guard =
+          options.max_site_length != 0 && span > options.max_site_length;
+
+      std::vector<std::vector<int>> column_slot_allele;
+      std::vector<uint64_t> ac;
+      uint64_t an = 0, ns = 0;
+      tally_columns(columns, slice_allele, alleles.size(), column_slot_allele,
+                    ac, an, ns);
+
+      const char prev = seg.last_base(ref_nodes[src_ref_index]);
+      // -a: snarl boundary id (>src>sink in gfaz's node space) for the ID
+      // column; otherwise "." (the default).
+      std::string id_field = ".";
+      if (options.emit_at) {
+        id_field.clear();
+        append_oriented_node(id_field, ref_nodes[src_ref_index], seg.names);
+        append_oriented_node(id_field, ref_nodes[sink_ref_index], seg.names);
+      }
+      StringSinkBuf sink;
+      if (!guard)
+        sink.str.reserve(allele_bytes + 64);
+      std::ostream line(&sink);
+      const uint64_t pos = write_record_head(line, contig_name, guard,
+                                             substitution, interior_start, prev,
+                                             ref_allele, alleles, ref_start,
+                                             id_field);
+      append_info_fields(line, ac, an, ns, guard);
+      // -a: AT (allele traversal), one '>'/'<'-oriented node path per allele
+      // (REF first), each = src boundary + interior + sink boundary, in
+      // gfaz's 1-based node space. Skipped under the megasite guard, which
+      // already collapses the alleles to a single symbolic <CPX> record.
+      if (options.emit_at && !guard) {
+        line << ";AT=";
+        for (size_t a = 0; a < alleles.size(); ++a) {
+          if (a)
+            line << ',';
+          std::string at;
+          append_oriented_node(at, ref_nodes[src_ref_index], seg.names);
+          if (a == 0) {
+            for (uint32_t i = src_ref_index + 1; i < sink_ref_index; ++i)
+              append_oriented_node(at, ref_nodes[i], seg.names);
+          } else {
+            const ObsView &src = allele_src[a];
+            const BlockVec<NodeId> &pool = thread_pool[src.tid];
+            for (uint32_t i = 0; i < src.len; ++i)
+              append_oriented_node(at, pool[src.off + i], seg.names);
+          }
+          append_oriented_node(at, ref_nodes[sink_ref_index], seg.names);
+          line << at;
+        }
+      }
+      append_gt_columns(line, column_slot_allele, guard, options);
+      lines[ci] = std::move(sink.str);
+      line_pos[ci] = pos;
+
+      for (uint32_t t : touched)
+        slice_allele[t] = -1;
     }
-    for (auto &v : per_thread)
-      for (auto &r : v)
-        records.push_back(std::move(r));
+
+    for (size_t ci = 0; ci < chunk_size; ++ci) {
+      if (lines[ci].empty())
+        continue;
+      if (!in_order) {
+        records.push_back(VcfRecord{line_pos[ci], std::move(lines[ci])});
+        continue;
+      }
+      if (wrote_any && line_pos[ci] <= last_pos)
+        throw std::logic_error("deconstruct: records out of reference order");
+      last_pos = line_pos[ci];
+      wrote_any = true;
+      out << lines[ci] << '\n';
+    }
   }
 
   return contig_length;
@@ -1186,9 +1312,10 @@ void deconstruct_to_vcf(const CompressedData &data,
   DoubledGraph snarl_graph;
   SegmentGraph seg_graph;
   if (options.use_snarls) {
-    snarl_graph = build_doubled_graph_from_links(data, seg.num_nodes);
     if (options.vg_compat)
       seg_graph = build_segment_graph_from_links(data, seg.num_nodes);
+    else
+      snarl_graph = build_doubled_graph_from_links(data, seg.num_nodes);
     if (data.num_links == 0)
       std::cerr << "Warning: deconstruct --snarl: container has no L-line "
                    "links; no snarls can be called.\n";
@@ -1261,7 +1388,7 @@ void deconstruct_to_vcf(const CompressedData &data,
                   seg, snarl_graph, seg_graph, slices, ref_slices[r],
                   sample_slices, columns_local, rules_first, rules_second,
                   rule_cache, min_rule_id, max_rule_id, delta_round, options,
-                  co.name, ref_start, records)
+                  co.name, ref_start, out, records)
             : deconstruct_contig(
                   seg, slices, ref_slices[r], sample_slices, columns_local,
                   rules_first, rules_second, rule_cache, min_rule_id,
