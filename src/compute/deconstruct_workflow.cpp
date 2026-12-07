@@ -399,6 +399,93 @@ void tally_columns(const std::vector<std::vector<std::vector<uint32_t>>> &column
   }
 }
 
+// One more observation of a site by a slice that already has one: a contig
+// that crosses the site again. (slice, allele).
+using RepeatObs = std::pair<uint32_t, int>;
+
+// tally_columns with vg's genotype choice (Deconstructor::choose_traversals).
+// A column whose haplotypes each show one allele is resolved as before. When
+// the contigs of a haplotype disagree, or a contig crosses the site more than
+// once, every observation of the sample is counted per allele (the reference
+// capped at one, so an alternate wins a tie), each haplotype takes its most
+// frequent allele (ties to the higher allele number), and a sample showing
+// more alleles than it has haplotypes is a conflict and is not called.
+void tally_columns_vg(
+    const std::vector<std::vector<std::vector<uint32_t>>> &columns,
+    const std::vector<int> &slice_allele, const std::vector<RepeatObs> &repeats,
+    const std::vector<uint32_t> &slice_column,
+    const std::vector<uint32_t> &slice_slot, size_t num_alleles,
+    std::vector<std::vector<int>> &column_slot_allele,
+    std::vector<uint64_t> &ac, uint64_t &an, uint64_t &ns) {
+  const size_t num_columns = columns.size();
+  column_slot_allele.assign(num_columns, {});
+  ac.assign(num_alleles, 0);
+  an = 0;
+  ns = 0;
+  std::vector<std::pair<uint32_t, int>> obs;  // (slot, allele)
+  std::vector<std::pair<int, uint32_t>> freq; // (allele, count)
+  for (size_t c = 0; c < num_columns; ++c) {
+    std::vector<int> &out = column_slot_allele[c];
+    out.reserve(columns[c].size());
+    bool choose = false;
+    for (const auto &slot : columns[c]) {
+      const int a = resolve_slot(slot, slice_allele);
+      out.push_back(a);
+      choose = choose || a == -2;
+    }
+    for (const RepeatObs &r : repeats)
+      choose = choose || slice_column[r.first] == c;
+    if (choose) {
+      obs.clear();
+      freq.clear();
+      for (size_t h = 0; h < columns[c].size(); ++h)
+        for (uint32_t local : columns[c][h])
+          if (slice_allele[local] >= 0)
+            obs.emplace_back(static_cast<uint32_t>(h), slice_allele[local]);
+      for (const RepeatObs &r : repeats)
+        if (slice_column[r.first] == c)
+          obs.emplace_back(slice_slot[r.first], r.second);
+      for (const auto &o : obs) {
+        auto f = std::find_if(freq.begin(), freq.end(),
+                              [&](const std::pair<int, uint32_t> &x) {
+                                return x.first == o.second;
+                              });
+        if (f == freq.end())
+          freq.emplace_back(o.second, 1u);
+        else if (o.second != 0)
+          ++f->second;
+      }
+      if (freq.size() > columns[c].size()) {
+        std::fill(out.begin(), out.end(), -2);
+      } else {
+        std::fill(out.begin(), out.end(), -1);
+        std::vector<uint32_t> best(out.size(), 0);
+        for (const auto &o : obs) {
+          uint32_t n = 0;
+          for (const auto &x : freq)
+            if (x.first == o.second)
+              n = x.second;
+          int &cur = out[o.first];
+          if (cur < 0 || n > best[o.first] ||
+              (n == best[o.first] && o.second > cur)) {
+            cur = o.second;
+            best[o.first] = n;
+          }
+        }
+      }
+    }
+    bool has = false;
+    for (int a : out)
+      if (a >= 0) {
+        ++an;
+        ++ac[a];
+        has = true;
+      }
+    if (has)
+      ++ns;
+  }
+}
+
 // Deconstruct one reference contig. Appends VCF records to `records`, returns
 // the contig length (sum of reference segment lengths).
 uint64_t deconstruct_contig(
@@ -963,6 +1050,15 @@ uint64_t deconstruct_contig_snarl(
     in_order = snarls[s].start_ref_index >= snarls[s - 1].end_ref_index;
 
   const size_t kChunk = size_t(1) << 15;
+  // Column and haplotype slot of every sample slice, for repeat observations.
+  std::vector<uint32_t> slice_column(num_samples_slices, 0);
+  std::vector<uint32_t> slice_slot(num_samples_slices, 0);
+  for (size_t c = 0; c < columns.size(); ++c)
+    for (size_t h = 0; h < columns[c].size(); ++h)
+      for (uint32_t local : columns[c][h]) {
+        slice_column[local] = static_cast<uint32_t>(c);
+        slice_slot[local] = static_cast<uint32_t>(h);
+      }
   std::vector<std::vector<int>> thread_slice_allele(
       T, std::vector<int>(num_samples_slices, -1));
   std::vector<std::string> lines;
@@ -1007,10 +1103,14 @@ uint64_t deconstruct_contig_snarl(
       // Reset only the slots we touch (slice_allele is reused across snarls).
       std::vector<uint32_t> touched;
       touched.reserve(obs_start[s + 1] - obs_start[s]);
+      // Earlier observations of slices that cross this site more than once.
+      std::vector<RepeatObs> repeats;
       std::string allele;
       for (uint32_t oi = obs_start[s]; oi < obs_start[s + 1]; ++oi) {
         const ObsView obs = view_of(obs_index[oi]);
         touched.push_back(obs.slice_local);
+        if (slice_allele[obs.slice_local] >= 0)
+          repeats.emplace_back(obs.slice_local, slice_allele[obs.slice_local]);
         if (obs.is_ref) {
           slice_allele[obs.slice_local] = 0;
           continue;
@@ -1056,8 +1156,13 @@ uint64_t deconstruct_contig_snarl(
       std::vector<std::vector<int>> column_slot_allele;
       std::vector<uint64_t> ac;
       uint64_t an = 0, ns = 0;
-      tally_columns(columns, slice_allele, alleles.size(), column_slot_allele,
-                    ac, an, ns);
+      if (options.vg_compat)
+        tally_columns_vg(columns, slice_allele, repeats, slice_column,
+                         slice_slot, alleles.size(), column_slot_allele, ac,
+                         an, ns);
+      else
+        tally_columns(columns, slice_allele, alleles.size(),
+                      column_slot_allele, ac, an, ns);
 
       const char prev = seg.last_base(ref_nodes[src_ref_index]);
       // -a: snarl boundary id (>src>sink in gfaz's node space) for the ID
