@@ -408,9 +408,14 @@ graph forks at node 4744342: vg's top-level chain follows the other branch
 enters that snarl without leaving it and vg emits nothing for the rest of the
 contig. gfaz anchors sites on the reference and reports them.
 
-Genotypes: on chr6, 0.027% of haplotype calls differ, none by a different
-allele. Where one haplotype's contigs cross a site with different alleles vg
-picks the more frequent one and gfaz writes `.` (31,313 calls); where vg blanks
-a whole sample as a conflict gfaz still calls the agreeing haplotype (48).
+Genotypes follow vg's choice (`Deconstructor::choose_traversals`) when the
+contigs of one haplotype cross a site with different alleles, or one contig
+crosses it more than once: every observation of the sample is counted per
+allele (the reference capped at one), each haplotype takes its most frequent
+allele with ties to the higher allele number, and a sample showing more alleles
+than it has haplotypes is not called. On chr6, 29 of 115.9 M genotype entries
+then differ from vg, and on chr1 25 of 141.9 M. All are ties between two
+alternate alleles, which depend on allele numbering; gfaz and vg order ALT
+alleles differently in about a quarter of multi-allelic records.
 
 Speed is unchanged by the boundary rule: 285 s for hprc-v1.1, 6 s for chr6.
