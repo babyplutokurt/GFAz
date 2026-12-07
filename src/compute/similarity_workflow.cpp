@@ -244,9 +244,17 @@ void similarity_to_tsv(const CompressedData &data,
   {
     ScopedOMPThreads omp_scope(options.num_threads);
     const int T = std::max(1, omp_scope.effective_threads());
+    // Every thread adds into the same triangle. When it is small its cache
+    // lines are shared by all threads and atomic updates contend, so each
+    // thread then sums into its own copy, added in at the end. A large
+    // triangle (thousands of paths) is updated in place: the copies would
+    // cost more memory than the contention costs time.
+    const bool private_sums = tri_size <= (size_t{1} << 20);
 #pragma omp parallel num_threads(T)
     {
       std::vector<std::pair<uint32_t, uint32_t>> on_node; // (group, visits)
+      std::vector<uint64_t> local(private_sums ? tri_size : 0, 0);
+      uint64_t *const sums = private_sums ? local.data() : inter.data();
 #pragma omp for schedule(dynamic, 256)
       for (long long node = 1; node <= static_cast<long long>(num_nodes);
            ++node) {
@@ -259,15 +267,26 @@ void similarity_to_tsv(const CompressedData &data,
         const uint64_t length = segment_lengths[node - 1];
         for (size_t i = 0; i < on_node.size(); ++i) {
           const uint32_t va = on_node[i].second;
-          uint64_t *row = inter.data() + tri(on_node[i].first, on_node[i].first) -
+          uint64_t *row = sums + tri(on_node[i].first, on_node[i].first) -
                           on_node[i].first;
-          for (size_t j = i; j < on_node.size(); ++j) {
-            const uint64_t add = length * std::min(va, on_node[j].second);
-            uint64_t &slot = row[on_node[j].first];
+          if (private_sums) {
+            for (size_t j = i; j < on_node.size(); ++j)
+              row[on_node[j].first] +=
+                  length * std::min(va, on_node[j].second);
+          } else {
+            for (size_t j = i; j < on_node.size(); ++j) {
+              const uint64_t add = length * std::min(va, on_node[j].second);
+              uint64_t &slot = row[on_node[j].first];
 #pragma omp atomic
-            slot += add;
+              slot += add;
+            }
           }
         }
+      }
+      if (private_sums) {
+#pragma omp critical(gfaz_similarity_sums)
+        for (size_t k = 0; k < tri_size; ++k)
+          inter[k] += local[k];
       }
     }
   }
