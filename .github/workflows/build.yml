@@ -1,0 +1,54 @@
+name: Build and test
+
+# Build the CPU libraries and the CLI on Linux and macOS, with the
+# libhandlegraph adapter that vg links, and run the test suite.
+on:
+  push:
+    branches:
+      - main
+      - fix/portable-writer
+  pull_request:
+    branches:
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Get submodules
+        # cuCollections is only for the CUDA backend, which is not built here.
+        run: git submodule update --init extern/fse extern/pybind11 extern/zstd
+
+      - name: Get libhandlegraph headers
+        run: git clone --depth 1 https://github.com/vgteam/libhandlegraph.git "$RUNNER_TEMP/libhandlegraph"
+
+      - name: Install packages (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev
+
+      - name: Install packages (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libomp zstd
+          echo "OpenMP_ROOT=$(brew --prefix libomp)" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_PYTHON_BINDINGS=OFF \
+            -DGFAZ_BUILD_HANDLEGRAPH=ON \
+            -DGFAZ_HANDLEGRAPH_INCLUDE_DIR="$RUNNER_TEMP/libhandlegraph/src/include"
+
+      - name: Build
+        run: cmake --build build -j 4
+
+      - name: Test
+        run: python3 tests/run_all.py

@@ -734,7 +734,9 @@ PYBIND11_MODULE(gfa_compression, m) {
 
   m.def("write_gfa", &write_gfa, "Write GfaGraph to GFA file", py::arg("graph"),
         py::arg("output_path"));
-  m.def("write_gfa_from_compressed_data", &write_gfa_from_compressed_data,
+  m.def("write_gfa_from_compressed_data",
+        static_cast<void (*)(const gfaz::CompressedData &, const std::string &,
+                             int)>(&write_gfa_from_compressed_data),
         "Write GFA directly from CompressedData without materializing full "
         "path/walk vectors",
         py::arg("data"), py::arg("output_path"),

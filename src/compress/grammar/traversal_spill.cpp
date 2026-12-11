@@ -462,6 +462,8 @@ void TraversalSpill::write_record(int fd, std::atomic<uint64_t> &cursor,
     }
     done += static_cast<size_t>(written);
   }
+#if defined(__linux__)
+  // Linux only: other systems keep the written pages cached.
   if (drop_page_cache()) {
     sync_file_range(fd, static_cast<off64_t>(offset),
                     static_cast<off64_t>(bytes),
@@ -470,6 +472,7 @@ void TraversalSpill::write_record(int fd, std::atomic<uint64_t> &cursor,
     posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes),
                   POSIX_FADV_DONTNEED);
   }
+#endif
 
   records_[i] =
       Record{offset, bytes, static_cast<uint32_t>(sequence.size()), codec};
@@ -528,10 +531,12 @@ void TraversalSpill::load(size_t i, std::vector<NodeId> &out) {
     }
     done += static_cast<size_t>(got);
   }
+#if defined(__linux__)
   if (drop_page_cache()) {
     posix_fadvise(read_fd_, static_cast<off_t>(record.offset),
                   static_cast<off_t>(record.bytes), POSIX_FADV_DONTNEED);
   }
+#endif
 
   if (record.codec >= kCodecTable) {
     decode_with_table(buffer.data(), record.steps,

@@ -194,7 +194,7 @@ private:
 };
 
 template <typename Formatter>
-void write_sequence_batch_stream(std::ofstream &out, size_t total_count,
+void write_sequence_batch_stream(std::ostream &out, size_t total_count,
                                  int num_threads, Formatter formatter) {
   if (total_count == 0)
     return;
@@ -236,7 +236,7 @@ constexpr size_t kRowsPerBlock = 16384;
 // appends them to `buffer`. Blocks are formatted in parallel, a batch at a
 // time, and each batch is written while the next one is formatted.
 template <typename FormatBlock>
-void write_row_blocks_stream(std::ofstream &out,
+void write_row_blocks_stream(std::ostream &out,
                              const std::vector<size_t> &block_rows,
                              int num_threads, FormatBlock format_block) {
   if (block_rows.size() < 2)
@@ -503,10 +503,6 @@ void write_gfa(const gfaz::GfaGraph &graph, const std::string &output_path) {
 void write_gfa_from_compressed_data(const gfaz::CompressedData &data,
                                     const std::string &output_path,
                                     int num_threads) {
-  ScopedOMPThreads omp_scope(num_threads);
-  std::vector<TimedDebugStage> debug_stages;
-  const auto writer_total_start = Clock::now();
-
   std::ofstream out(output_path);
   if (!out) {
     throw std::runtime_error(std::string(kWriterErrorPrefix) +
@@ -515,6 +511,23 @@ void write_gfa_from_compressed_data(const gfaz::CompressedData &data,
 
   GFAZ_LOG("Writing GFA directly from compressed data to " << output_path
                                                           << "...");
+  write_gfa_from_compressed_data(data, out, num_threads);
+  out.close();
+  log_cpu_decompression_memory_checkpoint("CPU Direct-Writer",
+                                          "after output close");
+
+  std::ifstream check(output_path, std::ios::binary | std::ios::ate);
+  const size_t file_size = static_cast<size_t>(check.tellg());
+  GFAZ_LOG("Wrote GFA file directly from compressed data: " << output_path
+                                                            << " (" << file_size
+                                                            << " bytes)");
+}
+
+void write_gfa_from_compressed_data(const gfaz::CompressedData &data,
+                                    std::ostream &out, int num_threads) {
+  ScopedOMPThreads omp_scope(num_threads);
+  std::vector<TimedDebugStage> debug_stages;
+  const auto writer_total_start = Clock::now();
 
   std::vector<int32_t> rules_first;
   std::vector<int32_t> rules_second;
@@ -959,15 +972,11 @@ void write_gfa_from_compressed_data(const gfaz::CompressedData &data,
   log_cpu_decompression_memory_checkpoint("CPU Direct-Writer",
                                           "after walk streaming");
 
-  out.close();
-  log_cpu_decompression_memory_checkpoint("CPU Direct-Writer",
-                                          "after output close");
-
-  std::ifstream check(output_path, std::ios::binary | std::ios::ate);
-  const size_t file_size = static_cast<size_t>(check.tellg());
-  GFAZ_LOG("Wrote GFA file directly from compressed data: " << output_path
-                                                            << " (" << file_size
-                                                            << " bytes)");
+  out.flush();
+  if (!out) {
+    throw std::runtime_error(std::string(kWriterErrorPrefix) +
+                             "failed to write GFA output");
+  }
 
   if (gfaz_debug_enabled()) {
     print_cpu_decompression_summary("CPU Direct-Writer", data);
