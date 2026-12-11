@@ -40,6 +40,9 @@ RepeatIndex RepeatIndex::build(const PathAccess &paths,
   // Call visit(row, haplotype, step) for every step of the blocks that lands
   // in a crowded zone.
   auto for_each_covered_step = [&](auto &&visit) {
+    // A local reference: Clang rejects a use of the captured one from the
+    // lambda inside the parallel region.
+    const RepeatIndex &index_out = out;
 #pragma omp parallel for schedule(dynamic, 64)
     for (size_t i = 0; i < blocks.size(); ++i) {
       const size_t hap = blocks[i].first;
@@ -47,8 +50,8 @@ RepeatIndex RepeatIndex::build(const PathAccess &paths,
       paths.for_each_step_in_blocks(hap, block, block + 1,
                                     [&](const PathStep &step) {
         const uint32_t node = tquery::abs_node_id(step.node);
-        if (out.covers(node))
-          visit(out.row_of(node), hap, step.step);
+        if (index_out.covers(node))
+          visit(index_out.row_of(node), hap, step.step);
       });
     }
   };
