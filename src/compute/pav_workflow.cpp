@@ -292,6 +292,9 @@ PavResult compute_pav(const CompressedData &data, const PavOptions &options) {
   // the traversals: one decode counts the groups on each node, a second one
   // writes them. Nothing is kept per traversal or per group in between. ---
   auto for_each_group_node = [&](auto &&use) {
+    // A local pointer: Clang rejects a use of the captured vector from the
+    // lambda inside the parallel region.
+    const uint8_t *const range_flags = in_range.data();
 #pragma omp parallel num_threads(T)
     {
       NodeSet seen(num_nodes);
@@ -301,7 +304,7 @@ PavResult compute_pav(const CompressedData &data, const PavOptions &options) {
         const uint32_t gid = static_cast<uint32_t>(gll);
         for (uint32_t s : meta.groups[gid])
           decode_slice(s, scratch, [&](uint32_t node) {
-            if (in_range[node])
+            if (range_flags[node])
               seen.insert(node);
           });
         seen.drain([&](uint32_t node) { use(gid, node); });
